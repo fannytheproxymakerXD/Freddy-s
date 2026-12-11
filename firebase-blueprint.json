@@ -1,0 +1,71 @@
+{
+  "entities": {
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Authenticated user display settings and workspace preferences synced across devices.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the signed-in user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name from Google profile or user customization.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional Google profile photo URL.",
+          "maxLength": 512
+        },
+        "themeId": {
+          "type": "string",
+          "description": "Active workspace theme identifier.",
+          "enum": ["cyberpunk", "flower-hill", "city", "mountain-sunset", "beach"]
+        },
+        "searchEngineId": {
+          "type": "string",
+          "description": "Selected default web search engine.",
+          "enum": ["freddys", "google", "duckduckgo", "bing", "brave", "wikipedia"]
+        },
+        "searchBehavior": {
+          "type": "string",
+          "description": "Whether web searches display in-tab or launch directly in proxy.",
+          "enum": ["in-tab", "new-tab"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user preferences were created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user preferences were last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "themeId",
+        "searchEngineId",
+        "searchBehavior",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserPreferences"
+      },
+      "description": "Per-user workspace preferences owned exclusively by the matching authenticated user."
+    }
+  }
+}

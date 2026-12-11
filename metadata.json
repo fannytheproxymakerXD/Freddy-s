@@ -1,0 +1,6 @@
+{
+  "name": "Freddy's",
+  "description": "A multi-tab search engine, gaming portal, AI assistant hub, and entertainment platform with customizable themes and privacy cloaking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
