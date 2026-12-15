@@ -1,8 +1,12 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import zlib from 'zlib';
 import { GoogleGenAI } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -226,7 +230,9 @@ function isGoogleFamilyHost(hostname: string): boolean {
     h.endsWith('.googleusercontent.com') ||
     h.endsWith('.googlevideo.com') ||
     h.endsWith('.ytimg.com') ||
-    h.endsWith('.ggpht.com')
+    h.endsWith('.ggpht.com') ||
+    h.endsWith('.withgoogle.com') ||
+    h.endsWith('.googlemail.com')
   );
 }
 
@@ -380,8 +386,18 @@ function buildProxyPath(targetUrl: string, sid?: string): string {
     : `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
 }
 
+function decodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/gi, '&')
+    .replace(/&#38;|&#x26;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>');
+}
+
 function resolveProxyTarget(rawRef: string, baseUrl: string): string | null {
-  const trimmed = rawRef.trim();
+  const trimmed = decodeHtmlEntities(rawRef).trim();
   if (
     !trimmed ||
     trimmed.startsWith('#') ||
@@ -519,11 +535,14 @@ function rewriteHtmlForProxy(html: string, finalUrl: string, sid: string): strin
     }
   );
 
-  // Rewrite attributes across all HTML tags (supports quoted + unquoted Google attributes)
-  stripped = stripped.replace(/<([a-zA-Z][a-zA-Z0-9:-]*)(\s+[^>]*?)?(\/?)>/g, (_full, tagName: string, attrs = '', selfClose: string) => {
-    if (!attrs) return `<${tagName}${selfClose}>`;
-    return `<${tagName}${rewriteAttributesInTag(attrs, effectiveBaseUrl, sid)}${selfClose}>`;
-  });
+  // Rewrite attributes across all HTML tags (supports quoted + unquoted Google attributes and quoted >)
+  stripped = stripped.replace(
+    /<([a-zA-Z][a-zA-Z0-9:-]*)((?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?)(\/?)>/g,
+    (_full, tagName: string, attrs = '', selfClose: string) => {
+      if (!attrs) return `<${tagName}${selfClose}>`;
+      return `<${tagName}${rewriteAttributesInTag(attrs, effectiveBaseUrl, sid)}${selfClose}>`;
+    }
+  );
 
   // Restore <style> and <script> blocks
   stripped = stripped.replace(/__FREDDY_STYLE_(\d+)__/g, (_m, idx) => styleTokens[Number(idx)] ?? '');
@@ -639,18 +658,19 @@ function rewriteHtmlForProxy(html: string, finalUrl: string, sid: string): strin
     var origFetch = window.fetch.bind(window);
     window.fetch = function(input, init) {
       try {
-        var nextInit = init ? Object.assign({}, init) : {};
-        nextInit.headers = new Headers(init && init.headers ? init.headers : {});
-        nextInit.headers.set('X-Freddy-Px-Sid', PX_SID);
         if (typeof input === 'string') {
-          input = toProxyUrl(input);
-        } else if (input && input.url) {
-          var nextUrl = toProxyUrl(input.url);
-          if (nextUrl !== input.url) {
-            input = new Request(nextUrl, input);
-          }
+          var nextInit = init ? Object.assign({}, init) : {};
+          nextInit.headers = new Headers(init && init.headers ? init.headers : {});
+          nextInit.headers.set('X-Freddy-Px-Sid', PX_SID);
+          return origFetch(toProxyUrl(input), nextInit);
         }
-        return origFetch(input, nextInit);
+        if (input && input.url) {
+          var nextUrl = toProxyUrl(input.url);
+          var reqClone = nextUrl !== input.url && input.mode !== 'navigate' ? new Request(nextUrl, input) : input;
+          try { reqClone.headers.set('X-Freddy-Px-Sid', PX_SID); } catch (e) {}
+          return origFetch(reqClone, init);
+        }
+        return origFetch(input, init);
       } catch (e) {
         return origFetch(input, init);
       }
@@ -662,12 +682,13 @@ function rewriteHtmlForProxy(html: string, finalUrl: string, sid: string): strin
     var origOpen = XMLHttpRequest.prototype.open;
     var origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function(method, url) {
+      var args = Array.prototype.slice.call(arguments);
       try {
         if (typeof url === 'string' && url.indexOf('/api/proxy/cookie') !== 0) {
-          arguments[1] = toProxyUrl(url);
+          args[1] = toProxyUrl(url);
         }
       } catch (e) {}
-      return origOpen.apply(this, arguments);
+      return origOpen.apply(this, args);
     };
     XMLHttpRequest.prototype.send = function() {
       try { this.setRequestHeader('X-Freddy-Px-Sid', PX_SID); } catch (e) {}
@@ -810,8 +831,11 @@ function rewriteHtmlForProxy(html: string, finalUrl: string, sid: string): strin
       try {
         var u = new URL(targetUrl);
         var data = new FormData(form);
+        data.forEach(function(_val, key) {
+          u.searchParams.delete(key);
+        });
         data.forEach(function(val, key) {
-          if (typeof val === 'string') u.searchParams.set(key, val);
+          if (typeof val === 'string') u.searchParams.append(key, val);
         });
         if (window.parent && window.parent !== window) {
           e.preventDefault();
@@ -924,6 +948,149 @@ function getUpstreamOriginReferer(req: Request, targetUrl: URL): string {
   return `${targetUrl.origin}/`;
 }
 
+interface ProxyUpstreamResponse {
+  status: number;
+  headers: {
+    get: (name: string) => string | null;
+    getSetCookie: () => string[];
+  };
+  text: () => Promise<string>;
+  arrayBuffer: () => Promise<ArrayBuffer>;
+}
+
+function proxyHttpFetch(
+  targetUrl: string,
+  options: {
+    method: string;
+    headers: Record<string, string>;
+    body?: Buffer;
+    signal: AbortSignal;
+  }
+): Promise<ProxyUpstreamResponse> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const mod = parsed.protocol === 'https:' ? https : http;
+
+    const reqHeaders: Record<string, string> = {
+      ...options.headers,
+      'Accept-Encoding': 'gzip, deflate, br',
+    };
+    if (options.body && options.body.length > 0) {
+      reqHeaders['Content-Length'] = String(options.body.length);
+    }
+
+    const upstreamReq = mod.request(
+      parsed,
+      {
+        method: options.method,
+        headers: reqHeaders,
+        maxHeaderSize: 131072,
+      },
+      (upstreamRes) => {
+        const status = upstreamRes.statusCode ?? 502;
+        const rawSetCookie = upstreamRes.headers['set-cookie'];
+        const setCookies = Array.isArray(rawSetCookie)
+          ? rawSetCookie
+          : rawSetCookie
+            ? [rawSetCookie]
+            : [];
+
+        const makeHeaders = () => ({
+          get(name: string): string | null {
+            const val = upstreamRes.headers[name.toLowerCase()];
+            if (Array.isArray(val)) return val.join(', ');
+            return typeof val === 'string' ? val : null;
+          },
+          getSetCookie(): string[] {
+            return setCookies;
+          },
+        });
+
+        const cleanupSignal = () => {
+          options.signal.removeEventListener('abort', onAbort);
+        };
+
+        const isRedirect =
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+          Boolean(upstreamRes.headers.location);
+
+        if (isRedirect || status === 204 || status === 304 || options.method === 'HEAD') {
+          upstreamRes.resume();
+          cleanupSignal();
+          resolve({
+            status,
+            headers: makeHeaders(),
+            async text() {
+              return '';
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          });
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let stream: NodeJS.ReadableStream = upstreamRes;
+        const encoding = (upstreamRes.headers['content-encoding'] || '').toLowerCase();
+        if (encoding.includes('br')) {
+          stream = upstreamRes.pipe(zlib.createBrotliDecompress());
+        } else if (encoding.includes('gzip')) {
+          stream = upstreamRes.pipe(zlib.createGunzip());
+        } else if (encoding.includes('deflate')) {
+          stream = upstreamRes.pipe(zlib.createInflate());
+        }
+
+        stream.on('data', (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+
+        stream.on('end', () => {
+          cleanupSignal();
+          const fullBuf = Buffer.concat(chunks);
+          resolve({
+            status,
+            headers: makeHeaders(),
+            async text(): Promise<string> {
+              return fullBuf.toString('utf8');
+            },
+            async arrayBuffer(): Promise<ArrayBuffer> {
+              return fullBuf.buffer.slice(fullBuf.byteOffset, fullBuf.byteOffset + fullBuf.byteLength);
+            },
+          });
+        });
+
+        stream.on('error', (err) => {
+          cleanupSignal();
+          reject(err);
+        });
+      }
+    );
+
+    const onAbort = () => {
+      const abortErr = new Error('The operation was aborted.');
+      abortErr.name = 'AbortError';
+      upstreamReq.destroy(abortErr);
+    };
+
+    if (options.signal.aborted) {
+      onAbort();
+      return;
+    }
+    options.signal.addEventListener('abort', onAbort, { once: true });
+
+    upstreamReq.on('error', (err) => {
+      options.signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+
+    if (options.body && options.body.length > 0) {
+      upstreamReq.write(options.body);
+    }
+    upstreamReq.end();
+  });
+}
+
 async function handleProxyRequest(
   req: Request,
   res: Response,
@@ -966,7 +1133,7 @@ async function handleProxyRequest(
         ? req.body
         : undefined;
 
-    let upstream: globalThis.Response | null = null;
+    let upstream: ProxyUpstreamResponse | null = null;
     const maxRedirects = 8;
 
     for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -994,9 +1161,16 @@ async function handleProxyRequest(
         'if-modified-since',
         'if-none-match',
         'x-goog-authuser',
+        'x-goog-api-key',
+        'x-goog-visitor-id',
+        'x-goog-encode-response-if-executable',
+        'x-client-data',
         'x-same-domain',
         'x-youtube-client-name',
         'x-youtube-client-version',
+        'x-youtube-page-cl',
+        'x-youtube-page-label',
+        'x-youtube-identity-token',
         'x-requested-with',
       ];
       for (const hName of passthroughHeaders) {
@@ -1015,20 +1189,14 @@ async function handleProxyRequest(
         upstreamHeaders['Content-Type'] = req.headers['content-type'];
       }
 
-      upstream = await fetch(currentUrl.href, {
+      upstream = await proxyHttpFetch(currentUrl.href, {
         method,
-        redirect: 'manual',
         signal: controller.signal,
         headers: upstreamHeaders,
-        body: bodyBuf ? new Uint8Array(bodyBuf) : undefined,
+        body: bodyBuf,
       });
 
-      const setCookies =
-        typeof upstream.headers.getSetCookie === 'function'
-          ? upstream.headers.getSetCookie()
-          : upstream.headers.get('set-cookie')
-            ? [upstream.headers.get('set-cookie') as string]
-            : [];
+      const setCookies = upstream.headers.getSetCookie();
       for (const sc of setCookies) {
         storeRawCookieString(sid, sc, currentUrl);
       }
@@ -1087,7 +1255,7 @@ async function handleProxyRequest(
       return;
     }
 
-    if (contentType.includes('text/html')) {
+    if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
       const html = await upstream.text();
       const rewritten = rewriteHtmlForProxy(html, finalUrl, sid);
       res.status(upstream.status);
@@ -1133,16 +1301,548 @@ async function handleProxyRequest(
   }
 }
 
+const EPHEMERAL_HMAC_SECRET = crypto.randomBytes(32);
+
+function getServerSigningKey(): Buffer | string {
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  return envSecret || EPHEMERAL_HMAC_SECRET;
+}
+
+function loadFirebaseAppletConfig(): { projectId: string; recaptchaSiteKey: string } {
+  try {
+    const raw = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: string; recaptchaSiteKey?: string };
+    return {
+      projectId: typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '',
+      recaptchaSiteKey: typeof parsed.recaptchaSiteKey === 'string' ? parsed.recaptchaSiteKey.trim() : '',
+    };
+  } catch {
+    return { projectId: '', recaptchaSiteKey: '' };
+  }
+}
+
+function getRecaptchaConfig(): {
+  mode: 'google' | 'challenge';
+  siteKey: string | null;
+  secretKey: string | null;
+} {
+  const appletCfg = loadFirebaseAppletConfig();
+  const siteKey = process.env.RECAPTCHA_SITE_KEY?.trim() || appletCfg.recaptchaSiteKey || null;
+  const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim() || null;
+  if (siteKey && secretKey) {
+    return { mode: 'google', siteKey, secretKey };
+  }
+  return { mode: 'challenge', siteKey: null, secretKey: null };
+}
+
+type ChallengeIconType = 'diamond' | 'sun' | 'zap' | 'cpu';
+
+interface StoredCaptchaChallenge {
+  expectedIds: number[];
+  expiresAt: number;
+}
+
+const activeCaptchaChallenges = new Map<string, StoredCaptchaChallenge>();
+const MAX_CAPTCHA_CHALLENGES = 1500;
+
+function signHmacPayload(payloadObj: Record<string, unknown>): string {
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getServerSigningKey())
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifyHmacPayload<T extends Record<string, unknown>>(token: string): T | null {
+  if (typeof token !== 'string' || !token.includes('.') || token.length > 2048) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getServerSigningKey())
+    .update(payloadB64)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as T;
+    if (typeof decoded.expiresAt === 'number' && decoded.expiresAt < Date.now()) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+let cachedFirebaseCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  if (cachedFirebaseCerts && cachedFirebaseCerts.expiresAt > Date.now()) {
+    return cachedFirebaseCerts.certs;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+  );
+  if (!resp.ok) {
+    throw new Error(`Unable to fetch Google public auth certificates (${resp.status}).`);
+  }
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeMs = maxAgeMatch ? Number(maxAgeMatch[1]) * 1000 : 3600_000;
+  const certs = (await resp.json()) as Record<string, string>;
+  cachedFirebaseCerts = { certs, expiresAt: Date.now() + Math.max(60_000, maxAgeMs) };
+  return certs;
+}
+
+interface VerifiedFirebaseJwt {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  name?: string;
+  picture?: string;
+  signInProvider: string;
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string,
+  expectedProjectId: string
+): Promise<VerifiedFirebaseJwt> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed Firebase ID token.');
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+    picture?: string;
+    firebase?: { sign_in_provider?: string };
+  };
+
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Unsupported Firebase token signing algorithm.');
+  }
+
+  const certs = await getFirebasePublicCerts();
+  const certPem = certs[header.kid];
+  if (!certPem) {
+    throw new Error('Unknown Firebase signing key ID.');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const signatureValid = verifier.verify(certPem, Buffer.from(signatureB64, 'base64url'));
+  if (!signatureValid) {
+    throw new Error('Firebase ID token signature check failed.');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== expectedProjectId) {
+    throw new Error('Firebase ID token audience mismatch.');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${expectedProjectId}`) {
+    throw new Error('Firebase ID token issuer mismatch.');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Firebase ID token has expired.');
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
+    throw new Error('Firebase ID token issued-at timestamp is invalid.');
+  }
+  if (!payload.sub || typeof payload.sub !== 'string' || payload.sub.length > 128) {
+    throw new Error('Firebase ID token subject missing.');
+  }
+
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : '',
+    emailVerified: Boolean(payload.email_verified),
+    name: typeof payload.name === 'string' ? payload.name : undefined,
+    picture: typeof payload.picture === 'string' ? payload.picture : undefined,
+    signInProvider: payload.firebase?.sign_in_provider || 'google.com',
+  };
+}
+
 async function startServer(): Promise<void> {
   const app = express();
   app.use('/api/proxy', express.raw({ type: '*/*', limit: '5mb' }));
-  app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const recaptcha = getRecaptchaConfig();
     res.json({
       ok: true,
       geminiConfigured: Boolean(getConfiguredGeminiKey()),
+      recaptchaMode: recaptcha.mode,
     });
+  });
+
+  app.get('/api/auth/config', (_req: Request, res: Response) => {
+    const appletCfg = loadFirebaseAppletConfig();
+    const recaptcha = getRecaptchaConfig();
+    res.json({
+      recaptchaMode: recaptcha.mode,
+      recaptchaSiteKey: recaptcha.siteKey,
+      firebaseProjectId: appletCfg.projectId,
+    });
+  });
+
+  app.get('/api/recaptcha/challenge', (_req: Request, res: Response) => {
+    const now = Date.now();
+    for (const [key, entry] of activeCaptchaChallenges.entries()) {
+      if (entry.expiresAt <= now) {
+        activeCaptchaChallenges.delete(key);
+      }
+    }
+    while (activeCaptchaChallenges.size >= MAX_CAPTCHA_CHALLENGES) {
+      const oldestKey = activeCaptchaChallenges.keys().next().value;
+      if (!oldestKey) break;
+      activeCaptchaChallenges.delete(oldestKey);
+    }
+
+    const targets: Array<{ type: Exclude<ChallengeIconType, 'cpu'>; label: string }> = [
+      { type: 'diamond', label: 'Select all tiles showing a Diamond' },
+      { type: 'sun', label: 'Select all tiles showing a Sun' },
+      { type: 'zap', label: 'Select all tiles showing a Lightning Bolt' },
+    ];
+    const picked = targets[crypto.randomInt(0, targets.length)];
+    const decoys: ChallengeIconType[] = ['diamond', 'sun', 'zap', 'cpu'].filter(
+      (t): t is ChallengeIconType => t !== picked.type
+    );
+
+    const targetCount = 3;
+    const rawPool: ChallengeIconType[] = [];
+    for (let i = 0; i < targetCount; i++) rawPool.push(picked.type);
+    for (let i = targetCount; i < 9; i++) {
+      rawPool.push(decoys[crypto.randomInt(0, decoys.length)]);
+    }
+    // Fisher-Yates shuffle with crypto.randomInt
+    for (let i = rawPool.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(0, i + 1);
+      const tmp = rawPool[i];
+      rawPool[i] = rawPool[j];
+      rawPool[j] = tmp;
+    }
+
+    const tiles = rawPool.map((type, idx) => ({ id: idx, type }));
+    const expectedIds = tiles.filter((t) => t.type === picked.type).map((t) => t.id);
+    const challengeId = crypto.randomUUID();
+    const expiresAt = now + 180_000;
+
+    activeCaptchaChallenges.set(challengeId, { expectedIds, expiresAt });
+    const challengeSig = signHmacPayload({ challengeId, expiresAt });
+
+    res.json({
+      challengeId,
+      promptLabel: picked.label,
+      tiles,
+      challengeSig,
+      expiresAt,
+    });
+  });
+
+  app.post('/api/recaptcha/verify', express.json({ limit: '32kb' }), async (req: Request, res: Response) => {
+    const body = req.body as {
+      mode?: unknown;
+      token?: unknown;
+      challengeId?: unknown;
+      challengeSig?: unknown;
+      selectedIds?: unknown;
+    };
+
+    const now = Date.now();
+
+    if (body?.mode === 'google-recaptcha') {
+      const recaptcha = getRecaptchaConfig();
+      if (recaptcha.mode !== 'google' || !recaptcha.secretKey) {
+        res.status(400).json({
+          verified: false,
+          error: 'Google reCAPTCHA keys are not configured on the server.',
+        });
+        return;
+      }
+
+      const token = typeof body.token === 'string' ? body.token.trim() : '';
+      if (!token || token.length > 4096) {
+        res.status(400).json({ verified: false, error: 'A valid reCAPTCHA response token is required.' });
+        return;
+      }
+
+      try {
+        const params = new URLSearchParams({
+          secret: recaptcha.secretKey,
+          response: token,
+        });
+        const forwardedFor = req.headers['x-forwarded-for'];
+        const remoteIp =
+          typeof forwardedFor === 'string'
+            ? forwardedFor.split(',')[0]?.trim()
+            : req.socket.remoteAddress;
+        if (remoteIp) {
+          params.set('remoteip', remoteIp);
+        }
+
+        const verifyRes = await fetch('https://www.google.com/recaptcha/api/siteverify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+        });
+        if (!verifyRes.ok) {
+          res.status(502).json({
+            verified: false,
+            error: `Google reCAPTCHA verification service returned ${verifyRes.status}.`,
+          });
+          return;
+        }
+        const verifyData = (await verifyRes.json()) as {
+          success?: boolean;
+          hostname?: string;
+          challenge_ts?: string;
+          'error-codes'?: string[];
+        };
+
+        if (!verifyData.success) {
+          res.status(400).json({
+            verified: false,
+            error: 'Google reCAPTCHA verification failed. Please retry the checkbox.',
+            errorCodes: verifyData['error-codes'] || [],
+          });
+          return;
+        }
+
+        const expiresAt = now + 900_000;
+        const verificationToken = signHmacPayload({
+          provider: 'google-recaptcha-v2',
+          verifiedAt: now,
+          expiresAt,
+          hostname: verifyData.hostname || '',
+        });
+
+        res.json({
+          verified: true,
+          provider: 'google-recaptcha-v2',
+          verifiedAt: now,
+          expiresAt,
+          hostname: verifyData.hostname || null,
+          challengeTs: verifyData.challenge_ts || null,
+          verificationToken,
+        });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          verified: false,
+          error: err instanceof Error ? err.message : 'Failed to reach Google reCAPTCHA server.',
+        });
+        return;
+      }
+    }
+
+    // Server-signed human verification challenge fallback
+    const challengeId = typeof body?.challengeId === 'string' ? body.challengeId.trim() : '';
+    const challengeSig = typeof body?.challengeSig === 'string' ? body.challengeSig.trim() : '';
+    const selectedRaw = Array.isArray(body?.selectedIds) ? body.selectedIds : null;
+
+    if (!challengeId || !challengeSig || !selectedRaw) {
+      res.status(400).json({ verified: false, error: 'Missing challenge verification payload.' });
+      return;
+    }
+
+    const sigData = verifyHmacPayload<{ challengeId?: string; expiresAt?: number }>(challengeSig);
+    if (!sigData || sigData.challengeId !== challengeId) {
+      res.status(400).json({
+        verified: false,
+        expired: true,
+        error: 'Challenge expired or invalid. Requesting a fresh check...',
+      });
+      return;
+    }
+
+    const stored = activeCaptchaChallenges.get(challengeId);
+    if (!stored || stored.expiresAt <= now) {
+      activeCaptchaChallenges.delete(challengeId);
+      res.status(400).json({
+        verified: false,
+        expired: true,
+        error: 'Challenge expired. Please refresh and try again.',
+      });
+      return;
+    }
+
+    const uniqueSelected = Array.from(
+      new Set(
+        selectedRaw.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 8)
+      )
+    ).sort((a, b) => a - b);
+
+    const expectedSorted = [...stored.expectedIds].sort((a, b) => a - b);
+    const matches =
+      expectedSorted.length === uniqueSelected.length &&
+      expectedSorted.every((val, idx) => val === uniqueSelected[idx]);
+
+    if (!matches) {
+      res.status(400).json({
+        verified: false,
+        error: 'Selection did not match the requested pattern. Please try again.',
+      });
+      return;
+    }
+
+    // Consume challenge so it cannot be replayed
+    activeCaptchaChallenges.delete(challengeId);
+
+    const expiresAt = now + 900_000;
+    const verificationToken = signHmacPayload({
+      provider: 'freddy-server-challenge',
+      verifiedAt: now,
+      expiresAt,
+    });
+
+    res.json({
+      verified: true,
+      provider: 'freddy-server-challenge',
+      verifiedAt: now,
+      expiresAt,
+      verificationToken,
+    });
+  });
+
+  app.post('/api/auth/verify-session', express.json({ limit: '32kb' }), async (req: Request, res: Response) => {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const body = req.body as { idToken?: unknown; verificationToken?: unknown } | undefined;
+    const idToken = bearerToken || (typeof body?.idToken === 'string' ? body.idToken.trim() : '');
+
+    if (!idToken) {
+      res.status(401).json({ ok: false, error: 'Missing Google Sign-In ID token.' });
+      return;
+    }
+
+    const appletCfg = loadFirebaseAppletConfig();
+    if (!appletCfg.projectId) {
+      res.status(500).json({ ok: false, error: 'Firebase project ID is not configured.' });
+      return;
+    }
+
+    try {
+      const verifiedUser = await verifyFirebaseIdToken(idToken, appletCfg.projectId);
+      const verificationToken =
+        typeof body?.verificationToken === 'string' ? body.verificationToken.trim() : '';
+      const receiptPayload = verificationToken
+        ? verifyHmacPayload<{ provider?: string; verifiedAt?: number }>(verificationToken)
+        : null;
+
+      res.json({
+        ok: true,
+        ...verifiedUser,
+        recaptchaVerified: Boolean(receiptPayload),
+        recaptchaProvider: receiptPayload?.provider || null,
+        recaptchaVerifiedAt: receiptPayload?.verifiedAt || null,
+      });
+    } catch (err) {
+      res.status(401).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to verify Google Sign-In token.',
+      });
+    }
+  });
+
+  app.get('/api/lumin-embed', (req: Request, res: Response) => {
+    const useProxy = req.query.proxy === '1';
+    const sdkUrl = 'https://cdn.jsdelivr.net/gh/luminsdk/script@latest/lumin.min.js';
+    const scriptSrc = useProxy ? `/api/proxy?url=${encodeURIComponent(sdkUrl)}` : sdkUrl;
+    const proxyBridge = useProxy
+      ? `<script>
+(function() {
+  function rewriteExt(u) {
+    if (typeof u !== 'string') return u;
+    if (u.indexOf('http://') === 0 || u.indexOf('https://') === 0) {
+      if (u.indexOf(window.location.origin) === 0) return u;
+      return '/api/proxy?url=' + encodeURIComponent(u);
+    }
+    return u;
+  }
+  if (window.fetch) {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      if (typeof input === 'string') return origFetch(rewriteExt(input), init);
+      if (input && input.url) {
+        var next = rewriteExt(input.url);
+        if (next !== input.url) return origFetch(new Request(next, input), init);
+      }
+      return origFetch(input, init);
+    };
+  }
+  if (window.XMLHttpRequest) {
+    var origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function(m, url) {
+      var args = Array.prototype.slice.call(arguments);
+      args[1] = rewriteExt(url);
+      return origOpen.apply(this, args);
+    };
+  }
+  var desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
+  if (desc && desc.set && desc.get) {
+    Object.defineProperty(HTMLIFrameElement.prototype, 'src', {
+      configurable: true,
+      get: function() { return desc.get.call(this); },
+      set: function(v) { return desc.set.call(this, rewriteExt(v)); }
+    });
+  }
+})();
+</script>`
+      : '';
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Lumin SDK Games</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: #090d16;
+        color: #f8fafc;
+        min-height: 100%;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      #games {
+        min-height: 100vh;
+        width: 100%;
+      }
+    </style>
+    ${proxyBridge}
+  </head>
+  <body>
+    <div id="games"></div>
+
+    <script src="${scriptSrc}"></script>
+    <script>
+      Lumin.init({
+        container: '#games',
+        theme: 'dark'
+      });
+    </script>
+  </body>
+</html>`);
   });
 
   app.get('/api/search', async (req: Request, res: Response) => {
@@ -1185,7 +1885,31 @@ async function startServer(): Promise<void> {
     await handleProxyRequest(req, res, rawUrl);
   });
 
-  app.post('/api/ai/chat', async (req: Request, res: Response) => {
+  let hydrogenCooldownUntil = 0;
+
+  function formatFriendlyGeminiError(error: unknown): string {
+    const raw = error instanceof Error ? error.message : String(error || 'Failed to reach Gemini.');
+    if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('403')) {
+      return 'Gemini API key error. Please check your GEMINI_API_KEY in Settings > Secrets.';
+    }
+    if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+      return 'Gemini rate limit or quota reached. Please try again shortly or verify your key in Settings > Secrets.';
+    }
+    if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.includes('high demand')) {
+      return 'Google Gemini models are temporarily busy. Please try again in a few seconds.';
+    }
+    try {
+      const parsed = JSON.parse(raw) as { error?: { message?: string } };
+      if (parsed?.error?.message) {
+        return formatFriendlyGeminiError(new Error(parsed.error.message));
+      }
+    } catch {
+      // not JSON
+    }
+    return raw.length > 260 ? `${raw.slice(0, 260)}...` : raw;
+  }
+
+  app.post('/api/ai/chat', express.json({ limit: '1mb' }), async (req: Request, res: Response) => {
     const apiKey = getConfiguredGeminiKey();
     if (!apiKey) {
       res.status(503).json({
@@ -1200,9 +1924,11 @@ async function startServer(): Promise<void> {
       systemInstruction?: string;
     };
 
-    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const messages = (Array.isArray(body.messages) ? body.messages : []).filter(
+      (m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim()
+    );
     const latestUserMessage = [...messages].reverse().find((m) => m.role === 'user');
-    if (!latestUserMessage || !latestUserMessage.content.trim()) {
+    if (!latestUserMessage) {
       res.status(400).json({ error: 'A user message is required.' });
       return;
     }
@@ -1211,48 +1937,103 @@ async function startServer(): Promise<void> {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
 
-    try {
-      const ai = createGeminiClient(apiKey);
-      const priorMessages = messages.slice(0, -1).map((m) => ({
-        role: m.role === 'assistant' ? ('model' as const) : ('user' as const),
-        parts: [{ text: m.content }],
-      }));
+    const systemInstruction =
+      typeof body.systemInstruction === 'string' && body.systemInstruction.trim()
+        ? body.systemInstruction.trim()
+        : "You are Freddy's built-in Google Gemini AI Agent. Be concise, accurate, and format code in markdown fenced blocks.";
 
-      const chat = ai.chats.create({
-        model: 'gemini-4-hydrogen',
-        history: priorMessages,
-        config: {
-          systemInstruction:
-            body.systemInstruction ||
-            "You are Freddy's built-in AI Agent. Be concise, accurate, and format code in markdown fenced blocks.",
-        },
-      });
+    const interactionInput =
+      messages.length === 1
+        ? messages[0].content.trim()
+        : messages.map((m) => ({
+            type: (m.role === 'assistant' ? 'model_output' : 'user_input') as 'model_output' | 'user_input',
+            content: [{ type: 'text' as const, text: m.content.trim() }],
+          }));
 
-      const stream = await chat.sendMessageStream({
-        message: latestUserMessage.content,
-      });
+    const ai = createGeminiClient(apiKey);
+    const now = Date.now();
+    const candidateModels =
+      now < hydrogenCooldownUntil
+        ? ['gemini-3.5-flash-lite']
+        : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
 
-      for await (const chunk of stream) {
-        const text = chunk.text ?? '';
-        if (text) {
-          res.write(`data: ${JSON.stringify({ text })}\n\n`);
+    let lastError: unknown = null;
+    let streamedAnyText = false;
+
+    for (const modelName of candidateModels) {
+      const attemptController = new AbortController();
+      const firstTokenTimer =
+        modelName === 'gemini-4-hydrogen'
+          ? setTimeout(() => attemptController.abort(), 8000)
+          : null;
+      try {
+        const stream = await ai.interactions.create(
+          {
+            model: modelName,
+            input: interactionInput,
+            system_instruction: systemInstruction,
+            stream: true,
+            store: false,
+          },
+          { signal: attemptController.signal }
+        );
+
+        for await (const event of stream) {
+          if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
+            if (firstTokenTimer) clearTimeout(firstTokenTimer);
+            streamedAnyText = true;
+            res.write(`data: ${JSON.stringify({ text: event.delta.text })}\n\n`);
+          }
+        }
+        if (firstTokenTimer) clearTimeout(firstTokenTimer);
+
+        res.write(`data: ${JSON.stringify({ done: true, model: modelName })}\n\n`);
+        res.end();
+        return;
+      } catch (error) {
+        if (firstTokenTimer) clearTimeout(firstTokenTimer);
+        lastError = error;
+        const errStr = error instanceof Error ? error.message : String(error || '');
+        const isAbort =
+          attemptController.signal.aborted ||
+          (error instanceof Error && (error.name === 'AbortError' || error.message.includes('AbortError')));
+        const isTransientOverload =
+          isAbort ||
+          errStr.includes('503') ||
+          errStr.includes('UNAVAILABLE') ||
+          errStr.includes('429') ||
+          errStr.includes('high demand');
+
+        if (modelName === 'gemini-4-hydrogen' && isTransientOverload) {
+          hydrogenCooldownUntil = Date.now() + 300_000;
+        }
+        if (streamedAnyText || !isTransientOverload) {
+          break;
         }
       }
-
-      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
-      res.end();
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Failed to generate AI response.';
-      res.write(`data: ${JSON.stringify({ error: message })}\n\n`);
-      res.end();
     }
+
+    res.write(`data: ${JSON.stringify({ error: formatFriendlyGeminiError(lastError) })}\n\n`);
+    res.end();
   });
 
   // Fallback router for root-relative paths emitted by proxied Google / web apps
+  const internalRoutes = new Set([
+    '/api/health',
+    '/api/auth/config',
+    '/api/auth/verify-session',
+    '/api/recaptcha/challenge',
+    '/api/recaptcha/verify',
+    '/api/search',
+    '/api/ai/chat',
+    '/api/lumin-embed',
+    '/api/proxy',
+    '/api/proxy/cookie',
+  ]);
+
   app.use(express.raw({ type: '*/*', limit: '5mb' }), async (req: Request, res: Response, next) => {
     if (
-      req.path.startsWith('/api/') ||
+      internalRoutes.has(req.path) ||
       req.path.startsWith('/src/') ||
       req.path.startsWith('/@') ||
       req.path.startsWith('/node_modules/')
@@ -1274,11 +2055,16 @@ async function startServer(): Promise<void> {
         return;
       }
       const targetUrl = new URL(req.originalUrl, upstreamBase).href;
+      const acceptsHtml =
+        typeof req.headers.accept === 'string' &&
+        req.headers.accept.includes('text/html') &&
+        !req.headers['x-requested-with'];
       const isDocNav =
         req.method.toUpperCase() === 'GET' &&
         (req.headers['sec-fetch-dest'] === 'document' ||
           req.headers['sec-fetch-dest'] === 'iframe' ||
-          req.headers['sec-fetch-mode'] === 'navigate');
+          req.headers['sec-fetch-mode'] === 'navigate' ||
+          acceptsHtml);
       if (isDocNav) {
         const sid = resolveProxySessionId(req, res, refSid);
         res.redirect(307, buildProxyPath(targetUrl, sid));

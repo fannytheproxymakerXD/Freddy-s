@@ -84,6 +84,17 @@ export const GAMES_CATALOG: GameEntry[] = [
     accentColor: '#10b981',
   },
   {
+    id: 'lumin-sdk-arcade',
+    title: 'Lumin SDK Arcade',
+    platform: 'lumin',
+    genre: 'Official Lumin SDK Hub',
+    description:
+      'Launch the live Lumin SDK dark-mode arcade powered directly by lumin.min.js with full catalog browsing and proxy fallback.',
+    controls: 'Mouse / Keyboard inside Lumin Hub',
+    engineType: 'lumin-sdk',
+    accentColor: '#38bdf8',
+  },
+  {
     id: 'lumin-neon-snake',
     title: 'Neon Snake Grid',
     platform: 'lumin',

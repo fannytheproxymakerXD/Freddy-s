@@ -30,6 +30,15 @@ export interface UserProfile {
   signedInAt: number;
 }
 
+export interface AuthVerificationSummary {
+  googleVerified: boolean;
+  emailVerified: boolean;
+  signInProvider: string;
+  recaptchaVerified: boolean;
+  recaptchaProvider: string | null;
+  recaptchaVerifiedAt: number | null;
+}
+
 export interface SearchResultItem {
   id: string;
   title: string;
@@ -78,7 +87,13 @@ export interface GameEntry {
   genre: string;
   description: string;
   controls: string;
-  engineType: 'canvas-prime' | 'canvas-breaker' | 'canvas-snake' | 'canvas-defender' | 'iframe';
+  engineType:
+    | 'canvas-prime'
+    | 'canvas-breaker'
+    | 'canvas-snake'
+    | 'canvas-defender'
+    | 'lumin-sdk'
+    | 'iframe';
   embedUrl?: string;
   accentColor: string;
 }

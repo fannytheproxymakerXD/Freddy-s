@@ -8,6 +8,7 @@ import {
   Maximize2,
   Minimize2,
   Play,
+  RotateCw,
   Search,
   ShieldCheck,
 } from 'lucide-react';
@@ -36,6 +37,8 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
   const [customEmbedUrl, setCustomEmbedUrl] = useState('');
   const [activeIframeUrl, setActiveIframeUrl] = useState<string | null>(null);
   const [useProxy, setUseProxy] = useState(true);
+  const [useLuminProxy, setUseLuminProxy] = useState(false);
+  const [luminNonce, setLuminNonce] = useState(0);
   const [iframeFailed, setIframeFailed] = useState(false);
   const theaterRef = useRef<HTMLDivElement | null>(null);
 
@@ -128,6 +131,35 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            {selectedGame.engineType === 'lumin-sdk' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setLuminNonce((n) => n + 1)}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold hover:opacity-90"
+                  style={{ borderColor: theme.borderColor, color: theme.textPrimary }}
+                  title="Reload Lumin SDK"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Reload</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUseLuminProxy((p) => !p)}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap"
+                  style={{
+                    borderColor: useLuminProxy ? theme.accentHex : theme.borderColor,
+                    backgroundColor: useLuminProxy ? theme.accentSoft : 'transparent',
+                    color: useLuminProxy ? theme.accentHex : theme.textSecondary,
+                  }}
+                  title="Route Lumin SDK script and requests through Freddy's built-in proxy if blocked"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Proxy: {useLuminProxy ? 'ON' : 'OFF'}</span>
+                </button>
+              </>
+            )}
+
             {selectedGame.engineType === 'iframe' && (
               <>
                 <form onSubmit={handleLoadCustomEmbed} className="hidden md:flex items-center gap-1.5">
@@ -204,7 +236,23 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
 
         {/* Game Viewport */}
         <div className="flex-1 flex flex-col min-h-0 overflow-y-auto freddy-scroll">
-          {selectedGame.engineType !== 'iframe' ? (
+          {selectedGame.engineType === 'lumin-sdk' ? (
+            <div className="flex-1 flex flex-col p-3 sm:p-5 min-h-[520px]">
+              <div
+                className="flex-1 relative rounded-2xl border overflow-hidden bg-[#090d16]"
+                style={{ borderColor: theme.borderColor }}
+              >
+                <iframe
+                  key={`lumin-theater-${useLuminProxy}-${luminNonce}`}
+                  src={`/api/lumin-embed?proxy=${useLuminProxy ? '1' : '0'}&_n=${luminNonce}`}
+                  title="Lumin SDK Arcade"
+                  className="w-full h-full min-h-[540px] border-0 block"
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+                  allow="fullscreen; autoplay"
+                />
+              </div>
+            </div>
+          ) : selectedGame.engineType !== 'iframe' ? (
             <CanvasMiniGame game={selectedGame} theme={theme} />
           ) : (
             <div className="flex-1 flex flex-col p-4 sm:p-6 min-h-[420px]">
@@ -354,6 +402,86 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
           </div>
         </div>
 
+        {/* Live Lumin SDK Embed Panel when Lumin SDK filter is active */}
+        {filter === 'lumin' && (
+          <div
+            className="rounded-2xl border overflow-hidden mb-6 backdrop-blur-xl"
+            style={{ backgroundColor: theme.cardBg, borderColor: theme.borderColor }}
+          >
+            <div
+              className="px-4 py-3 border-b flex flex-wrap items-center justify-between gap-3"
+              style={{ borderColor: theme.borderColor }}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
+                  style={{ backgroundColor: theme.accentSoft, color: theme.accentHex }}
+                >
+                  <Gamepad2 className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-display text-sm font-bold truncate">
+                    Lumin SDK Live Hub
+                  </div>
+                  <div className="text-[11px] truncate" style={{ color: theme.textSecondary }}>
+                    Dark theme powered by lumin.min.js
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setLuminNonce((n) => n + 1)}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold hover:opacity-90"
+                  style={{ borderColor: theme.borderColor, color: theme.textPrimary }}
+                  title="Reload Lumin SDK"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Reload</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUseLuminProxy((p) => !p)}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap"
+                  style={{
+                    borderColor: useLuminProxy ? theme.accentHex : theme.borderColor,
+                    backgroundColor: useLuminProxy ? theme.accentSoft : 'transparent',
+                    color: useLuminProxy ? theme.accentHex : theme.textSecondary,
+                  }}
+                  title="Route Lumin SDK through Freddy's built-in proxy if direct CDN is filtered"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Proxy: {useLuminProxy ? 'ON' : 'OFF'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenGame('lumin-sdk-arcade')}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-opacity hover:opacity-90 whitespace-nowrap"
+                  style={{
+                    backgroundColor: theme.accentHex,
+                    color: theme.accentContrastText,
+                  }}
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Theater Mode</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="bg-[#090d16]">
+              <iframe
+                key={`lumin-inline-${useLuminProxy}-${luminNonce}`}
+                src={`/api/lumin-embed?proxy=${useLuminProxy ? '1' : '0'}&_n=${luminNonce}`}
+                title="Lumin SDK Live Arcade"
+                className="w-full h-[540px] border-0 block"
+                sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+                allow="fullscreen; autoplay"
+              />
+            </div>
+          </div>
+        )}
+
         {/* Catalog Grid */}
         {filteredGames.length === 0 ? (
           <div
@@ -402,7 +530,11 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
                       </div>
                       <span className="text-xs font-medium" style={{ color: theme.textSecondary }}>
                         {isGnMath ? 'GN-Math' : 'Lumin SDK'} ·{' '}
-                        {game.engineType === 'iframe' ? 'Web Frame' : 'HTML5 Canvas'}
+                        {game.engineType === 'lumin-sdk'
+                          ? 'Official SDK'
+                          : game.engineType === 'iframe'
+                            ? 'Web Frame'
+                            : 'HTML5 Canvas'}
                       </span>
                     </div>
 

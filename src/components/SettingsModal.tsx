@@ -1,18 +1,27 @@
 import React from 'react';
 import {
   Check,
+  CheckCircle2,
   ExternalLink,
   Eye,
   EyeOff,
   Globe,
+  LogOut,
   Palette,
   Search,
   Shield,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import { SEARCH_ENGINE_LIST } from '../data/searchEngines';
 import { THEME_LIST, type ThemeConfig } from '../data/themes';
-import type { SearchBehavior, SearchEngineId, ThemeId } from '../types';
+import type {
+  AuthVerificationSummary,
+  SearchBehavior,
+  SearchEngineId,
+  ThemeId,
+  UserProfile,
+} from '../types';
 
 interface SettingsModalProps {
   theme: ThemeConfig;
@@ -21,12 +30,15 @@ interface SettingsModalProps {
   searchBehavior: SearchBehavior;
   autoCloakEnabled: boolean;
   lockedCloak: boolean;
+  user: UserProfile;
+  authVerification: AuthVerificationSummary | null;
   onChangeTheme: (id: ThemeId) => void;
   onChangeSearchEngine: (id: SearchEngineId) => void;
   onChangeSearchBehavior: (behavior: SearchBehavior) => void;
   onToggleAutoCloak: () => void;
   onToggleLockCloak: () => void;
   onLaunchAboutBlank: () => void;
+  onSignOut: () => void;
   onClose: () => void;
 }
 
@@ -37,12 +49,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   searchBehavior,
   autoCloakEnabled,
   lockedCloak,
+  user,
+  authVerification,
   onChangeTheme,
   onChangeSearchEngine,
   onChangeSearchBehavior,
   onToggleAutoCloak,
   onToggleLockCloak,
   onLaunchAboutBlank,
+  onSignOut,
   onClose,
 }) => {
   return (
@@ -304,6 +319,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     Wrap Freddy&apos;s inside a blank cloaked browser window.
                   </div>
                 </div>
+              </button>
+            </div>
+          </section>
+
+          {/* Section 4: Google Account & reCAPTCHA Verification */}
+          <section className="pt-6 border-t" style={{ borderColor: theme.borderColor }}>
+            <div className="flex items-center gap-2 mb-3">
+              <ShieldCheck className="w-4 h-4" style={{ color: theme.accentHex }} />
+              <h3 className="font-display text-base font-bold">04. Google Account &amp; reCAPTCHA</h3>
+            </div>
+
+            <div
+              className="rounded-xl border p-4 flex flex-wrap items-center justify-between gap-4"
+              style={{ backgroundColor: theme.cardBg, borderColor: theme.borderColor }}
+            >
+              <div className="space-y-1.5 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm font-bold truncate">{user.name}</span>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-500">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {authVerification?.googleVerified ? 'Google ID Verified' : 'Google Signed In'}
+                  </span>
+                </div>
+                <div className="text-xs truncate" style={{ color: theme.textSecondary }}>
+                  {user.email}
+                </div>
+                <div className="text-[11px]" style={{ color: theme.textSecondary }}>
+                  reCAPTCHA Checker:{' '}
+                  <strong style={{ color: theme.textPrimary }}>
+                    {authVerification?.recaptchaVerified
+                      ? authVerification.recaptchaProvider === 'google-recaptcha-v2'
+                        ? 'Google reCAPTCHA v2 Verified'
+                        : 'Server Human Check Verified'
+                      : 'Active Session'}
+                  </strong>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-500/40 text-xs font-semibold text-rose-400 hover:bg-rose-500/10 shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sign Out &amp; Re-Verify</span>
               </button>
             </div>
           </section>

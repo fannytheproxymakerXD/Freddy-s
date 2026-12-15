@@ -1,9 +1,11 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type Unsubscribe,
   type User,
@@ -102,6 +104,55 @@ export async function signInWithGooglePopup(): Promise<User> {
   return credential.user;
 }
 
+export async function signInWithGoogleRedirect(): Promise<void> {
+  await signInWithRedirect(auth, googleProvider);
+}
+
+export async function consumeGoogleRedirectResult(): Promise<User | null> {
+  try {
+    const result = await getRedirectResult(auth);
+    return result?.user ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyGoogleSessionOnServer(
+  user: User,
+  recaptchaVerificationToken?: string | null
+): Promise<{
+  ok: boolean;
+  emailVerified: boolean;
+  signInProvider: string;
+  recaptchaVerified: boolean;
+  recaptchaProvider: string | null;
+  recaptchaVerifiedAt: number | null;
+}> {
+  const idToken = await user.getIdToken();
+  const res = await fetch('/api/auth/verify-session', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      verificationToken: recaptchaVerificationToken || undefined,
+    }),
+  });
+  if (!res.ok) {
+    const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errPayload.error || 'Server Google session verification failed.');
+  }
+  return (await res.json()) as {
+    ok: boolean;
+    emailVerified: boolean;
+    signInProvider: string;
+    recaptchaVerified: boolean;
+    recaptchaProvider: string | null;
+    recaptchaVerifiedAt: number | null;
+  };
+}
+
 export async function signOutGoogle(): Promise<void> {
   await signOut(auth);
 }
@@ -115,11 +166,15 @@ export function formatGoogleAuthError(error: unknown): string {
     case 'auth/popup-closed-by-user':
       return 'Sign-in window was closed before completing Google authentication.';
     case 'auth/popup-blocked':
-      return 'Your browser blocked the Google Sign-In popup. Please allow popups for this site and try again.';
+      return 'Your browser blocked the Google Sign-In popup. Allow popups or use the redirect fallback below.';
     case 'auth/cancelled-popup-request':
       return 'Sign-in request was cancelled. Please try clicking Sign in with Google once.';
     case 'auth/unauthorized-domain':
       return 'This preview domain is not authorized yet in Firebase Auth settings.';
+    case 'auth/operation-not-allowed':
+      return 'Google Sign-In is not enabled in Firebase Authentication providers for this project.';
+    case 'auth/user-disabled':
+      return 'This Google account has been disabled in Firebase Authentication.';
     case 'auth/network-request-failed':
       return 'Network error while reaching Google Sign-In. Check your connection and retry.';
     default:

@@ -30,14 +30,17 @@ import { SEARCH_ENGINES } from './data/searchEngines';
 import { THEME_LIST, THEMES } from './data/themes';
 import { useAutoCloak } from './hooks/useAutoCloak';
 import {
+  consumeGoogleRedirectResult,
   loadUserPreferences,
   signOutGoogle,
   subscribeToAuthChanges,
   syncUserPreferences,
+  verifyGoogleSessionOnServer,
 } from './lib/firebase';
 import { synthAudio } from './services/synthAudio';
 import type {
   AiChatMessage,
+  AuthVerificationSummary,
   DiscordChannel,
   GameCategory,
   MusicTrack,
@@ -149,6 +152,8 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authVerification, setAuthVerification] = useState<AuthVerificationSummary | null>(null);
+  const recaptchaTokenRef = useRef<string | null>(null);
   const [selectedAvatarId, setSelectedAvatarId] = useState<string>(
     () => localStorage.getItem('freddy_avatar_id_v1') || AVATAR_PRESETS[0].id
   );
@@ -197,6 +202,33 @@ export default function App() {
   // Auth Readiness Gate & real Google Sign-In state subscription
   useEffect(() => {
     localStorage.removeItem('freddy_user_v1');
+    try {
+      const savedReceiptRaw = sessionStorage.getItem('freddy_recaptcha_receipt');
+      if (savedReceiptRaw) {
+        const parsed = JSON.parse(savedReceiptRaw) as {
+          verificationToken?: string;
+          provider?: string;
+          verifiedAt?: number;
+        };
+        if (parsed.verificationToken) {
+          recaptchaTokenRef.current = parsed.verificationToken;
+          setAuthVerification((prev) => ({
+            googleVerified: prev?.googleVerified ?? false,
+            emailVerified: prev?.emailVerified ?? false,
+            signInProvider: prev?.signInProvider ?? 'google.com',
+            recaptchaVerified: true,
+            recaptchaProvider: parsed.provider || null,
+            recaptchaVerifiedAt: parsed.verifiedAt || null,
+          }));
+        }
+        sessionStorage.removeItem('freddy_recaptcha_receipt');
+      }
+    } catch {
+      // ignore
+    }
+
+    void consumeGoogleRedirectResult();
+
     const unsubscribe = subscribeToAuthChanges((fbUser) => {
       setFirebaseUser(fbUser);
       setAvatarImgError(false);
@@ -211,8 +243,24 @@ export default function App() {
           photoUrl: fbUser.photoURL || undefined,
           signedInAt: Date.now(),
         });
+        void verifyGoogleSessionOnServer(fbUser, recaptchaTokenRef.current)
+          .then((verified) => {
+            setAuthVerification((prev) => ({
+              googleVerified: verified.ok,
+              emailVerified: verified.emailVerified,
+              signInProvider: verified.signInProvider,
+              recaptchaVerified: verified.recaptchaVerified || Boolean(prev?.recaptchaVerified),
+              recaptchaProvider: verified.recaptchaProvider || prev?.recaptchaProvider || null,
+              recaptchaVerifiedAt: verified.recaptchaVerifiedAt || prev?.recaptchaVerifiedAt || null,
+            }));
+          })
+          .catch(() => {
+            // Non-fatal if offline cert check cannot reach googleapis.com
+          });
       } else {
         prefsLoadedUidRef.current = null;
+        recaptchaTokenRef.current = null;
+        setAuthVerification(null);
         setUser(null);
       }
       setAuthReady(true);
@@ -731,6 +779,17 @@ export default function App() {
         onChangeTheme={setThemeId}
         selectedAvatarId={selectedAvatarId}
         onSelectAvatarId={setSelectedAvatarId}
+        onVerifiedReceipt={(summary, token) => {
+          recaptchaTokenRef.current = token;
+          setAuthVerification((prev) => ({
+            googleVerified: summary.googleVerified ?? prev?.googleVerified ?? false,
+            emailVerified: summary.emailVerified ?? prev?.emailVerified ?? false,
+            signInProvider: summary.signInProvider ?? prev?.signInProvider ?? 'google.com',
+            recaptchaVerified: summary.recaptchaVerified ?? prev?.recaptchaVerified ?? true,
+            recaptchaProvider: summary.recaptchaProvider ?? prev?.recaptchaProvider ?? null,
+            recaptchaVerifiedAt: summary.recaptchaVerifiedAt ?? prev?.recaptchaVerifiedAt ?? null,
+          }));
+        }}
       />
     );
   }
@@ -1044,6 +1103,9 @@ export default function App() {
                       <div className="text-[11px] truncate" style={{ color: theme.textSecondary }}>
                         {user.email}
                       </div>
+                      <div className="text-[10px] font-semibold text-emerald-500 mt-0.5">
+                        {authVerification?.googleVerified ? 'Google ID Verified' : 'Google Account'}
+                      </div>
                     </div>
                   </div>
                   <button
@@ -1318,6 +1380,8 @@ export default function App() {
           searchBehavior={searchBehavior}
           autoCloakEnabled={autoCloakEnabled}
           lockedCloak={lockedCloak}
+          user={user}
+          authVerification={authVerification}
           onChangeTheme={setThemeId}
           onChangeSearchEngine={setSearchEngineId}
           onChangeSearchBehavior={setSearchBehavior}
@@ -1329,6 +1393,10 @@ export default function App() {
               setAboutBlankNotice(true);
             }
             setShowSettingsModal(false);
+          }}
+          onSignOut={() => {
+            setShowSettingsModal(false);
+            void handleSignOut();
           }}
           onClose={() => setShowSettingsModal(false)}
         />

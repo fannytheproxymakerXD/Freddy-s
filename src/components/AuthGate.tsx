@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Cpu,
@@ -17,8 +18,32 @@ import {
 } from 'lucide-react';
 import { AVATAR_PRESETS } from '../data/portalCatalog';
 import { THEME_LIST, type ThemeConfig } from '../data/themes';
-import { formatGoogleAuthError, signInWithGooglePopup } from '../lib/firebase';
-import type { ThemeId } from '../types';
+import {
+  formatGoogleAuthError,
+  signInWithGooglePopup,
+  signInWithGoogleRedirect,
+  verifyGoogleSessionOnServer,
+} from '../lib/firebase';
+import type { AuthVerificationSummary, ThemeId } from '../types';
+
+declare global {
+  interface Window {
+    grecaptcha?: {
+      render: (
+        container: HTMLElement,
+        params: {
+          sitekey: string;
+          theme?: 'dark' | 'light';
+          callback?: (token: string) => void;
+          'expired-callback'?: () => void;
+          'error-callback'?: () => void;
+        }
+      ) => number;
+      reset: (widgetId?: number) => void;
+    };
+    onFreddyRecaptchaLoad?: () => void;
+  }
+}
 
 interface AuthGateProps {
   theme: ThemeConfig;
@@ -26,61 +51,22 @@ interface AuthGateProps {
   onChangeTheme: (id: ThemeId) => void;
   selectedAvatarId: string;
   onSelectAvatarId: (id: string) => void;
+  onVerifiedReceipt?: (summary: Partial<AuthVerificationSummary>, token: string) => void;
 }
 
-interface CaptchaChallenge {
+interface ServerChallenge {
+  challengeId: string;
   promptLabel: string;
-  targetType: 'diamond' | 'sun' | 'zap';
   tiles: Array<{ id: number; type: 'diamond' | 'sun' | 'zap' | 'cpu' }>;
+  challengeSig: string;
+  expiresAt: number;
 }
 
-const CHALLENGES: CaptchaChallenge[] = [
-  {
-    promptLabel: 'Select all tiles showing a Diamond',
-    targetType: 'diamond',
-    tiles: [
-      { id: 0, type: 'diamond' },
-      { id: 1, type: 'cpu' },
-      { id: 2, type: 'sun' },
-      { id: 3, type: 'zap' },
-      { id: 4, type: 'diamond' },
-      { id: 5, type: 'cpu' },
-      { id: 6, type: 'sun' },
-      { id: 7, type: 'diamond' },
-      { id: 8, type: 'zap' },
-    ],
-  },
-  {
-    promptLabel: 'Select all tiles showing a Sun',
-    targetType: 'sun',
-    tiles: [
-      { id: 0, type: 'sun' },
-      { id: 1, type: 'zap' },
-      { id: 2, type: 'diamond' },
-      { id: 3, type: 'sun' },
-      { id: 4, type: 'cpu' },
-      { id: 5, type: 'sun' },
-      { id: 6, type: 'diamond' },
-      { id: 7, type: 'cpu' },
-      { id: 8, type: 'zap' },
-    ],
-  },
-  {
-    promptLabel: 'Select all tiles showing a Lightning Bolt',
-    targetType: 'zap',
-    tiles: [
-      { id: 0, type: 'cpu' },
-      { id: 1, type: 'zap' },
-      { id: 2, type: 'sun' },
-      { id: 3, type: 'diamond' },
-      { id: 4, type: 'zap' },
-      { id: 5, type: 'cpu' },
-      { id: 6, type: 'zap' },
-      { id: 7, type: 'sun' },
-      { id: 8, type: 'diamond' },
-    ],
-  },
-];
+interface VerificationReceipt {
+  verificationToken: string;
+  provider: string;
+  verifiedAt: number;
+}
 
 export const AuthGate: React.FC<AuthGateProps> = ({
   theme,
@@ -88,29 +74,185 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   onChangeTheme,
   selectedAvatarId,
   onSelectAvatarId,
+  onVerifiedReceipt,
 }) => {
-  // Interactive reCAPTCHA state machine
+  // Server-driven reCAPTCHA configuration
+  const [recaptchaMode, setRecaptchaMode] = useState<'loading' | 'google' | 'challenge'>('loading');
+  const [recaptchaSiteKey, setRecaptchaSiteKey] = useState<string | null>(null);
+
+  // Checker state machine
   const [captchaState, setCaptchaState] = useState<'idle' | 'spinning' | 'challenge' | 'verified'>('idle');
-  const [challengeIndex, setChallengeIndex] = useState(0);
+  const [activeChallenge, setActiveChallenge] = useState<ServerChallenge | null>(null);
   const [selectedTiles, setSelectedTiles] = useState<number[]>([]);
+  const [isVerifyingCaptcha, setIsVerifyingCaptcha] = useState(false);
   const [captchaError, setCaptchaError] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<VerificationReceipt | null>(null);
+
+  // Google reCAPTCHA v2 DOM refs
+  const recaptchaContainerRef = useRef<HTMLDivElement | null>(null);
+  const recaptchaWidgetIdRef = useRef<number | null>(null);
 
   // Real Google Sign-In state
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [popupBlocked, setPopupBlocked] = useState(false);
   const [showSetupGuide, setShowSetupGuide] = useState(false);
 
-  const activeChallenge = CHALLENGES[challengeIndex];
+  // Load server auth / reCAPTCHA configuration
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch('/api/auth/config');
+        if (!res.ok) throw new Error('Config request failed');
+        const cfg = (await res.json()) as {
+          recaptchaMode?: 'google' | 'challenge';
+          recaptchaSiteKey?: string | null;
+        };
+        if (cancelled) return;
+        if (cfg.recaptchaMode === 'google' && cfg.recaptchaSiteKey) {
+          setRecaptchaSiteKey(cfg.recaptchaSiteKey);
+          setRecaptchaMode('google');
+        } else {
+          setRecaptchaMode('challenge');
+        }
+      } catch {
+        if (!cancelled) {
+          setRecaptchaMode('challenge');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const verifyGoogleRecaptchaToken = useCallback(
+    async (token: string) => {
+      setCaptchaError(null);
+      setIsVerifyingCaptcha(true);
+      setCaptchaState('spinning');
+      try {
+        const res = await fetch('/api/recaptcha/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'google-recaptcha', token }),
+        });
+        const data = (await res.json()) as {
+          verified?: boolean;
+          provider?: string;
+          verifiedAt?: number;
+          verificationToken?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.verified || !data.verificationToken) {
+          throw new Error(data.error || 'Google reCAPTCHA verification failed.');
+        }
+        const nextReceipt: VerificationReceipt = {
+          verificationToken: data.verificationToken,
+          provider: data.provider || 'google-recaptcha-v2',
+          verifiedAt: data.verifiedAt || Date.now(),
+        };
+        setReceipt(nextReceipt);
+        setCaptchaState('verified');
+        onVerifiedReceipt?.(
+          {
+            recaptchaVerified: true,
+            recaptchaProvider: nextReceipt.provider,
+            recaptchaVerifiedAt: nextReceipt.verifiedAt,
+          },
+          nextReceipt.verificationToken
+        );
+      } catch (err) {
+        setCaptchaState('idle');
+        setCaptchaError(err instanceof Error ? err.message : 'Unable to verify reCAPTCHA.');
+      } finally {
+        setIsVerifyingCaptcha(false);
+      }
+    },
+    [onVerifiedReceipt]
+  );
+
+  // Render Google reCAPTCHA v2 script & widget when configured
+  useEffect(() => {
+    if (recaptchaMode !== 'google' || !recaptchaSiteKey) return;
+
+    let cancelled = false;
+    const renderWidget = () => {
+      if (cancelled || !recaptchaContainerRef.current || !window.grecaptcha) return;
+      if (recaptchaWidgetIdRef.current !== null) return;
+      try {
+        recaptchaContainerRef.current.innerHTML = '';
+        recaptchaWidgetIdRef.current = window.grecaptcha.render(recaptchaContainerRef.current, {
+          sitekey: recaptchaSiteKey,
+          theme: theme.isDark ? 'dark' : 'light',
+          callback: (token: string) => {
+            void verifyGoogleRecaptchaToken(token);
+          },
+          'expired-callback': () => {
+            setReceipt(null);
+            setCaptchaState('idle');
+            setCaptchaError('reCAPTCHA expired. Please verify again.');
+          },
+          'error-callback': () => {
+            setRecaptchaMode('challenge');
+            setCaptchaError('Google reCAPTCHA widget could not connect; switched to server check.');
+          },
+        });
+      } catch {
+        setRecaptchaMode('challenge');
+      }
+    };
+
+    if (window.grecaptcha && typeof window.grecaptcha.render === 'function') {
+      renderWidget();
+      return;
+    }
+
+    window.onFreddyRecaptchaLoad = () => {
+      renderWidget();
+    };
+
+    const existing = document.querySelector('script[data-freddy-recaptcha="1"]');
+    if (!existing) {
+      const script = document.createElement('script');
+      script.src = 'https://www.google.com/recaptcha/api.js?onload=onFreddyRecaptchaLoad&render=explicit';
+      script.async = true;
+      script.defer = true;
+      script.setAttribute('data-freddy-recaptcha', '1');
+      script.onerror = () => {
+        if (!cancelled) {
+          setRecaptchaMode('challenge');
+        }
+      };
+      document.head.appendChild(script);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [recaptchaMode, recaptchaSiteKey, theme.isDark, verifyGoogleRecaptchaToken]);
+
+  const fetchServerChallenge = useCallback(async () => {
+    setCaptchaError(null);
+    setCaptchaState('spinning');
+    setSelectedTiles([]);
+    try {
+      const res = await fetch('/api/recaptcha/challenge');
+      if (!res.ok) throw new Error('Unable to load verification challenge.');
+      const data = (await res.json()) as ServerChallenge;
+      setActiveChallenge(data);
+      setCaptchaState('challenge');
+    } catch (err) {
+      setCaptchaState('idle');
+      setCaptchaError(err instanceof Error ? err.message : 'Challenge request failed.');
+    }
+  }, []);
 
   const handleCheckboxClick = () => {
     if (captchaState === 'verified' || captchaState === 'spinning') return;
-    setCaptchaError(null);
     setAuthError(null);
-    setCaptchaState('spinning');
-    window.setTimeout(() => {
-      setSelectedTiles([]);
-      setCaptchaState('challenge');
-    }, 600);
+    void fetchServerChallenge();
   };
 
   const toggleTile = (tileId: number) => {
@@ -120,41 +262,120 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     );
   };
 
-  const handleVerifyTiles = () => {
-    const expectedIds = activeChallenge.tiles
-      .filter((t) => t.type === activeChallenge.targetType)
-      .map((t) => t.id)
-      .sort();
-    const chosenIds = [...selectedTiles].sort();
+  const handleVerifyTiles = async () => {
+    if (!activeChallenge || isVerifyingCaptcha) return;
+    setCaptchaError(null);
+    setIsVerifyingCaptcha(true);
+    try {
+      const res = await fetch('/api/recaptcha/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'challenge',
+          challengeId: activeChallenge.challengeId,
+          challengeSig: activeChallenge.challengeSig,
+          selectedIds: selectedTiles,
+        }),
+      });
+      const data = (await res.json()) as {
+        verified?: boolean;
+        expired?: boolean;
+        provider?: string;
+        verifiedAt?: number;
+        verificationToken?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.verified || !data.verificationToken) {
+        if (data.expired) {
+          void fetchServerChallenge();
+        } else {
+          setSelectedTiles([]);
+        }
+        throw new Error(data.error || 'Verification failed.');
+      }
 
-    const matches =
-      expectedIds.length === chosenIds.length &&
-      expectedIds.every((val, idx) => val === chosenIds[idx]);
-
-    if (matches) {
-      setCaptchaError(null);
+      const nextReceipt: VerificationReceipt = {
+        verificationToken: data.verificationToken,
+        provider: data.provider || 'freddy-server-challenge',
+        verifiedAt: data.verifiedAt || Date.now(),
+      };
+      setReceipt(nextReceipt);
       setCaptchaState('verified');
-    } else {
-      setCaptchaError('Selection did not match. Please try the highlighted pattern again.');
-      setSelectedTiles([]);
+      onVerifiedReceipt?.(
+        {
+          recaptchaVerified: true,
+          recaptchaProvider: nextReceipt.provider,
+          recaptchaVerifiedAt: nextReceipt.verifiedAt,
+        },
+        nextReceipt.verificationToken
+      );
+    } catch (err) {
+      setCaptchaError(err instanceof Error ? err.message : 'Selection did not match.');
+    } finally {
+      setIsVerifyingCaptcha(false);
     }
   };
 
-  const handleCycleChallenge = () => {
+  const handleResetChecker = () => {
+    setReceipt(null);
     setCaptchaError(null);
     setSelectedTiles([]);
-    setChallengeIndex((prev) => (prev + 1) % CHALLENGES.length);
+    setCaptchaState('idle');
+    if (recaptchaMode === 'google' && window.grecaptcha && recaptchaWidgetIdRef.current !== null) {
+      try {
+        window.grecaptcha.reset(recaptchaWidgetIdRef.current);
+      } catch {
+        // ignore
+      }
+    }
   };
 
   const handleGoogleSignIn = async () => {
-    if (captchaState !== 'verified' || isSigningIn) return;
+    if (captchaState !== 'verified' || !receipt || isSigningIn) return;
+    setAuthError(null);
+    setPopupBlocked(false);
+    setIsSigningIn(true);
+    try {
+      const fbUser = await signInWithGooglePopup();
+      try {
+        const verified = await verifyGoogleSessionOnServer(fbUser, receipt.verificationToken);
+        onVerifiedReceipt?.(
+          {
+            googleVerified: verified.ok,
+            emailVerified: verified.emailVerified,
+            signInProvider: verified.signInProvider,
+            recaptchaVerified: verified.recaptchaVerified,
+            recaptchaProvider: verified.recaptchaProvider,
+            recaptchaVerifiedAt: verified.recaptchaVerifiedAt,
+          },
+          receipt.verificationToken
+        );
+      } catch {
+        // Firebase Auth already signed in; non-fatal if offline cert fetch skipped
+      }
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-blocked') {
+        setPopupBlocked(true);
+      }
+      setAuthError(formatGoogleAuthError(error));
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleGoogleRedirectFallback = async () => {
+    if (captchaState !== 'verified' || !receipt || isSigningIn) return;
     setAuthError(null);
     setIsSigningIn(true);
     try {
-      await signInWithGooglePopup();
+      sessionStorage.setItem('freddy_recaptcha_receipt', JSON.stringify(receipt));
+      await signInWithGoogleRedirect();
     } catch (error) {
       setAuthError(formatGoogleAuthError(error));
-    } finally {
       setIsSigningIn(false);
     }
   };
@@ -165,6 +386,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     if (type === 'zap') return <Zap className="w-6 h-6" />;
     return <Cpu className="w-6 h-6" />;
   };
+
+  const checkerStatusLabel =
+    captchaState === 'verified'
+      ? 'Passed'
+      : isVerifyingCaptcha || captchaState === 'spinning'
+        ? 'Checking...'
+        : 'Required';
 
   return (
     <div
@@ -226,7 +454,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </div>
           <h1 className="font-display text-3xl font-bold tracking-tight">Freddy&apos;s</h1>
           <p className="text-sm mt-1.5" style={{ color: theme.textSecondary }}>
-            Sign in with your Google Account to launch your multi-tab workspace and sync settings.
+            Complete the reCAPTCHA check and sign in with your Google Account to launch your workspace.
           </p>
         </div>
 
@@ -261,111 +489,183 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </div>
         </div>
 
-        {/* Interactive reCAPTCHA Widget */}
+        {/* Server-Verified reCAPTCHA Checker */}
         <div
           className="rounded-xl border p-3.5 mb-5"
           style={{
-            backgroundColor: theme.isDark ? 'rgba(9, 13, 22, 0.7)' : 'rgba(255, 255, 255, 0.82)',
-            borderColor: theme.borderColor,
+            backgroundColor: theme.isDark ? 'rgba(9, 13, 22, 0.72)' : 'rgba(255, 255, 255, 0.85)',
+            borderColor: captchaState === 'verified' ? 'rgba(16, 185, 129, 0.5)' : theme.borderColor,
           }}
         >
-          <div className="flex items-center justify-between gap-3">
-            <button
-              type="button"
-              onClick={handleCheckboxClick}
-              disabled={captchaState === 'verified'}
-              className="flex items-center gap-3 text-left group focus-visible:outline-none"
-            >
+          {/* Checker Header Row */}
+          <div
+            className="flex items-center justify-between gap-2 pb-2.5 mb-2.5 border-b text-[11px]"
+            style={{ borderColor: theme.borderColor, color: theme.textSecondary }}
+          >
+            <span className="flex items-center gap-1.5 font-semibold">
+              <ShieldCheck className="w-3.5 h-3.5" style={{ color: theme.accentHex }} />
+              <span>
+                {recaptchaMode === 'google' ? 'Google reCAPTCHA v2' : 'reCAPTCHA Checker'}
+              </span>
+            </span>
+            <div className="flex items-center gap-2">
               <span
-                className="w-7 h-7 rounded-md border flex items-center justify-center transition-colors shrink-0"
+                className="font-mono font-semibold"
                 style={{
-                  borderColor: captchaState === 'verified' ? '#10b981' : theme.borderColor,
-                  backgroundColor:
-                    captchaState === 'verified'
-                      ? 'rgba(16, 185, 129, 0.16)'
-                      : theme.isDark
-                        ? 'rgba(255,255,255,0.04)'
-                        : '#ffffff',
+                  color: captchaState === 'verified' ? '#10b981' : theme.accentHex,
                 }}
               >
-                {captchaState === 'spinning' && (
-                  <RefreshCw className="w-4 h-4 animate-spin" style={{ color: theme.accentHex }} />
-                )}
-                {captchaState === 'verified' && (
-                  <Check className="w-4 h-4 text-emerald-500 stroke-[3]" />
-                )}
+                {checkerStatusLabel}
               </span>
-              <span className="text-sm font-medium">
-                {captchaState === 'verified' ? 'Human verification passed' : "I'm not a robot"}
-              </span>
-            </button>
-
-            <div className="flex flex-col items-end shrink-0 text-[10px] leading-tight" style={{ color: theme.textSecondary }}>
-              <ShieldCheck className="w-5 h-5 mb-0.5" style={{ color: theme.accentHex }} />
-              <span>reCAPTCHA</span>
+              {captchaState === 'verified' && (
+                <button
+                  type="button"
+                  onClick={handleResetChecker}
+                  className="underline hover:opacity-80"
+                  style={{ color: theme.textSecondary }}
+                >
+                  Re-check
+                </button>
+              )}
             </div>
           </div>
 
-          {/* Interactive 3x3 Challenge Grid */}
-          {captchaState === 'challenge' && (
-            <div className="mt-3.5 pt-3.5 border-t" style={{ borderColor: theme.borderColor }}>
-              <div className="flex items-center justify-between gap-2 mb-2.5">
-                <p className="text-xs font-semibold">{activeChallenge.promptLabel}</p>
+          {recaptchaMode === 'loading' ? (
+            <div className="flex items-center gap-2 py-2 text-xs" style={{ color: theme.textSecondary }}>
+              <RefreshCw className="w-4 h-4 animate-spin" style={{ color: theme.accentHex }} />
+              <span>Initializing reCAPTCHA checker...</span>
+            </div>
+          ) : recaptchaMode === 'google' ? (
+            <div>
+              <div ref={recaptchaContainerRef} className="min-h-[78px] flex items-center justify-center" />
+              {captchaState === 'verified' && receipt && (
+                <div className="mt-2 flex items-center gap-1.5 text-xs text-emerald-500 font-medium">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>Verified by Google reCAPTCHA &amp; server check</span>
+                </div>
+              )}
+              {captchaError && <p className="text-xs text-rose-500 mt-2">{captchaError}</p>}
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-3">
                 <button
                   type="button"
-                  onClick={handleCycleChallenge}
-                  className="p-1.5 rounded-lg hover:opacity-80 transition-opacity"
-                  title="New challenge"
+                  onClick={handleCheckboxClick}
+                  disabled={captchaState === 'verified'}
+                  className="flex items-center gap-3 text-left group focus-visible:outline-none"
+                >
+                  <span
+                    className="w-7 h-7 rounded-md border flex items-center justify-center transition-colors shrink-0"
+                    style={{
+                      borderColor: captchaState === 'verified' ? '#10b981' : theme.borderColor,
+                      backgroundColor:
+                        captchaState === 'verified'
+                          ? 'rgba(16, 185, 129, 0.16)'
+                          : theme.isDark
+                            ? 'rgba(255,255,255,0.04)'
+                            : '#ffffff',
+                    }}
+                  >
+                    {captchaState === 'spinning' && (
+                      <RefreshCw className="w-4 h-4 animate-spin" style={{ color: theme.accentHex }} />
+                    )}
+                    {captchaState === 'verified' && (
+                      <Check className="w-4 h-4 text-emerald-500 stroke-[3]" />
+                    )}
+                  </span>
+                  <span className="text-sm font-medium">
+                    {captchaState === 'verified'
+                      ? 'Human verification passed'
+                      : "I'm not a robot"}
+                  </span>
+                </button>
+
+                <div
+                  className="flex flex-col items-end shrink-0 text-[10px] leading-tight"
                   style={{ color: theme.textSecondary }}
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                </button>
+                  <ShieldCheck className="w-5 h-5 mb-0.5" style={{ color: theme.accentHex }} />
+                  <span>Server Check</span>
+                </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2 mb-3">
-                {activeChallenge.tiles.map((tile) => {
-                  const isSelected = selectedTiles.includes(tile.id);
-                  return (
+              {/* Server-Issued 3x3 Randomized Challenge Grid */}
+              {captchaState === 'challenge' && activeChallenge && (
+                <div className="mt-3.5 pt-3.5 border-t" style={{ borderColor: theme.borderColor }}>
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <p className="text-xs font-semibold">{activeChallenge.promptLabel}</p>
                     <button
-                      key={tile.id}
                       type="button"
-                      onClick={() => toggleTile(tile.id)}
-                      className="h-14 rounded-lg border flex items-center justify-center transition-all duration-150"
-                      style={{
-                        borderColor: isSelected ? theme.accentHex : theme.borderColor,
-                        backgroundColor: isSelected ? theme.accentSoft : 'transparent',
-                        color: isSelected ? theme.accentHex : theme.textSecondary,
-                      }}
+                      onClick={() => void fetchServerChallenge()}
+                      className="p-1.5 rounded-lg hover:opacity-80 transition-opacity"
+                      title="New server challenge"
+                      style={{ color: theme.textSecondary }}
                     >
-                      {renderTileIcon(tile.type)}
+                      <RefreshCw className="w-3.5 h-3.5" />
                     </button>
-                  );
-                })}
-              </div>
+                  </div>
 
-              {captchaError && (
-                <p className="text-xs text-rose-500 mb-2">{captchaError}</p>
+                  <div className="grid grid-cols-3 gap-2 mb-3">
+                    {activeChallenge.tiles.map((tile) => {
+                      const isSelected = selectedTiles.includes(tile.id);
+                      return (
+                        <button
+                          key={tile.id}
+                          type="button"
+                          onClick={() => toggleTile(tile.id)}
+                          className="h-14 rounded-lg border flex items-center justify-center transition-all duration-150"
+                          style={{
+                            borderColor: isSelected ? theme.accentHex : theme.borderColor,
+                            backgroundColor: isSelected ? theme.accentSoft : 'transparent',
+                            color: isSelected ? theme.accentHex : theme.textSecondary,
+                          }}
+                        >
+                          {renderTileIcon(tile.type)}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {captchaError && <p className="text-xs text-rose-500 mb-2">{captchaError}</p>}
+
+                  <button
+                    type="button"
+                    disabled={isVerifyingCaptcha}
+                    onClick={() => void handleVerifyTiles()}
+                    className="w-full py-2 rounded-lg text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-60"
+                    style={{ backgroundColor: theme.accentHex, color: theme.accentContrastText }}
+                  >
+                    {isVerifyingCaptcha ? 'Verifying on server...' : 'Verify Selection'}
+                  </button>
+                </div>
               )}
 
-              <button
-                type="button"
-                onClick={handleVerifyTiles}
-                className="w-full py-2 rounded-lg text-xs font-semibold transition-opacity hover:opacity-90"
-                style={{ backgroundColor: theme.accentHex, color: theme.accentContrastText }}
-              >
-                Verify Selection
-              </button>
-            </div>
+              {captchaState !== 'challenge' && captchaError && (
+                <p className="text-xs text-rose-500 mt-2">{captchaError}</p>
+              )}
+            </>
           )}
         </div>
 
         {authError && (
           <div
-            className="mb-4 px-3.5 py-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-400 text-xs flex items-start gap-2 leading-relaxed"
+            className="mb-4 px-3.5 py-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-400 text-xs space-y-2 leading-relaxed"
             role="alert"
           >
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{authError}</span>
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{authError}</span>
+            </div>
+            {popupBlocked && (
+              <button
+                type="button"
+                onClick={() => void handleGoogleRedirectFallback()}
+                className="underline font-semibold text-rose-300 hover:text-rose-200"
+              >
+                Continue via Google Redirect instead
+              </button>
+            )}
           </div>
         )}
 
@@ -384,12 +684,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           {captchaState !== 'verified' ? (
             <>
               <Lock className="w-4 h-4" />
-              <span>Complete verification to Sign in with Google</span>
+              <span>Complete reCAPTCHA check to Sign in with Google</span>
             </>
           ) : isSigningIn ? (
             <>
               <RefreshCw className="w-4 h-4 animate-spin text-slate-700" />
-              <span>Connecting to Google...</span>
+              <span>Signing in with Google...</span>
             </>
           ) : (
             <>
@@ -427,7 +727,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           >
             <span className="flex items-center gap-1.5">
               <KeyRound className="w-3.5 h-3.5" style={{ color: theme.accentHex }} />
-              Authentication &amp; AI Configuration
+              Google Sign-In &amp; reCAPTCHA Status
             </span>
             {showSetupGuide ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
@@ -443,14 +743,15 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             >
               <p>
                 <strong style={{ color: theme.textPrimary }}>1. Google Sign-In Active:</strong>{' '}
-                Authenticates securely with your real Google account via Firebase Authentication and
-                syncs your theme &amp; search engine preferences across devices.
+                Uses Firebase Authentication with your real Google account and verifies your ID token
+                on the server.
               </p>
               <p>
-                <strong style={{ color: theme.textPrimary }}>2. Gemini AI Agent:</strong> Add{' '}
-                <code className="font-mono">GEMINI_API_KEY</code> in the AI Studio{' '}
-                <strong>Settings &gt; Secrets</strong> panel (or <code className="font-mono">.env</code>) to
-                enable live <code className="font-mono">gemini-4-hydrogen</code> responses.
+                <strong style={{ color: theme.textPrimary }}>2. Google reCAPTCHA v2 (Optional Keys):</strong>{' '}
+                Add <code className="font-mono">RECAPTCHA_SITE_KEY</code> and{' '}
+                <code className="font-mono">RECAPTCHA_SECRET_KEY</code> in{' '}
+                <strong>Settings &gt; Secrets</strong> to render Google&apos;s official v2 widget;
+                otherwise Freddy&apos;s runs a server-signed human verification check automatically.
               </p>
             </div>
           )}

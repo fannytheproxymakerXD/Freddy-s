@@ -196,6 +196,9 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         setIsStreaming(false);
       },
       onError: (message) => {
+        onUpdateMessages((prev) =>
+          prev.filter((m) => !(m.id === assistantId && !m.content.trim()))
+        );
         setErrorMsg(message);
         setIsStreaming(false);
       },
@@ -233,7 +236,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
               <div className="font-display font-bold text-base">Freddy AI Agent</div>
               <div className="text-xs" style={{ color: theme.textSecondary }}>
                 {geminiConfigured
-                  ? 'Connected to Gemini 4 Hydrogen'
+                  ? 'Connected to Google Gemini'
                   : 'Smart Preview Mode · Ready for GEMINI_API_KEY'}
               </div>
             </div>
